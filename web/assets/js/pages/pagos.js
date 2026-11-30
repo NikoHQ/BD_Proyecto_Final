@@ -140,33 +140,37 @@ async function openReservationPayment(id) {
     feedback(error.message);
     return;
   }
-  if (pago && pago.estado === 'PAGADO') {
+  const esDiferencia = Boolean(pago && pago.estado === 'PAGADO' && saldo > 0);
+  if ((pago && pago.estado === 'PAGADO' && saldo <= 0) || saldo <= 0) {
     feedback('La reserva ya tiene un pago vigente.');
     return;
   }
-  showDialog(`Registrar pago · #R-${id}`, `<form id="reservation-payment-form" data-reservation-id="${id}" class="row g-3">
+  const titulo = esDiferencia ? `Cobrar diferencia · #R-${id}` : `Registrar pago · #R-${id}`;
+  const boton = esDiferencia ? 'Cobrar diferencia' : 'Registrar pago';
+  showDialog(titulo, `<form id="reservation-payment-form" data-reservation-id="${id}" data-payment-mode="${esDiferencia ? 'diferencia' : 'registrar'}" class="row g-3">
     <div class="col-12"><p class="mb-0"><strong>Cliente</strong> ${escapeHtml(row?.cliente || pendiente?.cliente || '—')}</p>
       <p class="mb-0"><strong>Saldo pendiente</strong> ${money.format(saldo)}</p></div>
     <div class="col-sm-6"><label class="form-label">Monto<input class="form-control" name="amount" type="number" value="${saldo}" readonly></label></div>
     <div class="col-sm-6"><label class="form-label">Medio<select class="form-select" name="method">${Object.entries(pagosMedios).map(([, nombre]) => `<option>${nombre}</option>`).join('')}</select></label></div>
     <p class="small text-secondary mb-0">El pago es por el importe exacto acordado; el backend valida el estado y el doble cobro.</p>
     <p id="payment-error" class="text-danger small mb-0" role="alert"></p>
-    <div class="d-flex justify-content-end"><button class="btn btn-accent">Registrar pago</button></div></form>`);
+    <div class="d-flex justify-content-end"><button class="btn btn-accent">${boton}</button></div></form>`);
 }
 
 async function saveReservationPayment(form) {
   const id = Number(form.dataset.reservationId);
+  const esDiferencia = form.dataset.paymentMode === 'diferencia';
   const valores = Object.fromEntries(new FormData(form));
   const medio = mediosPagoApi[valores.method];
   const error = $('payment-error');
   error.textContent = '';
   try {
-    await pagosApi.registrar(id, medio);
+    await (esDiferencia ? pagosApi.diferencia(id, medio) : pagosApi.registrar(id, medio));
     dialog.hide();
     await recargarAgenda(date);
     pagosCargados = false;
     await cargarPagos();
-    feedback(`Pago registrado en #R-${id}.`);
+    feedback(esDiferencia ? `Diferencia cobrada en #R-${id}.` : `Pago registrado en #R-${id}.`);
     render();
   } catch (fallo) {
     error.textContent = fallo.message;

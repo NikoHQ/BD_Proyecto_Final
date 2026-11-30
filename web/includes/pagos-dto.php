@@ -46,16 +46,17 @@ function pagosLista(string $desde, string $hasta): array
     ], $filas);
 }
 
-/** Reservas confirmadas que todavia no tienen un pago vigente. */
+/** Reservas confirmadas con saldo pendiente por cobrar segun SGCD_PKG_PAGOS.saldo_reserva. */
 function reservasPorCobrar(?string $desde = null, ?string $hasta = null): array
 {
-    $sql = 'SELECT r.ID_RESERVA, r.INICIO_RESERVA, r.TERMINO_RESERVA, r.IMPORTE_ACORDADO,
-                   r.ESTADO_RESERVA, c.NOMBRE_CLIENTE, ca.NOMBRE_CANCHA
+    $sql = 'SELECT r.ID_RESERVA, r.INICIO_RESERVA, r.TERMINO_RESERVA,
+                   SGCD_PKG_PAGOS.saldo_reserva(r.ID_RESERVA) AS SALDO_PENDIENTE,
+                   r.IMPORTE_ACORDADO, r.ESTADO_RESERVA, c.NOMBRE_CLIENTE, ca.NOMBRE_CANCHA
               FROM SGCD_RESERVAS r
               JOIN SGCD_CANCHAS ca ON ca.ID_CANCHA = r.ID_CANCHA
               LEFT JOIN SGCD_CLIENTES c ON c.ID_CLIENTE = r.ID_CLIENTE
-              LEFT JOIN SGCD_PAGOS p ON p.ID_RESERVA = r.ID_RESERVA AND p.ESTADO_PAGO = \'PAGADO\'
-             WHERE r.ESTADO_RESERVA = \'CONFIRMADA\' AND p.ID_PAGO IS NULL';
+             WHERE r.ESTADO_RESERVA = \'CONFIRMADA\'
+               AND SGCD_PKG_PAGOS.saldo_reserva(r.ID_RESERVA) > 0';
     $binds = [];
     if ($desde !== null && $hasta !== null) {
         $siguiente = (new DateTimeImmutable($hasta))->modify('+1 day')->format('Y-m-d');
@@ -67,7 +68,8 @@ function reservasPorCobrar(?string $desde = null, ?string $hasta = null): array
         'reserva' => (int) $f['ID_RESERVA'],
         'inicio' => $f['INICIO_RESERVA'],
         'termino' => $f['TERMINO_RESERVA'],
-        'importe' => (float) $f['IMPORTE_ACORDADO'],
+        'importe' => (float) $f['SALDO_PENDIENTE'],
+        'acordado' => (float) $f['IMPORTE_ACORDADO'],
         'estado' => $f['ESTADO_RESERVA'],
         'cliente' => $f['NOMBRE_CLIENTE'],
         'cancha' => $f['NOMBRE_CANCHA'],

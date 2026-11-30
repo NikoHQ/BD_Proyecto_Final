@@ -18,8 +18,7 @@ BEGIN
     SELECT COUNT(*) INTO v_objetos
     FROM USER_OBJECTS
     WHERE OBJECT_NAME LIKE 'SGCD%' OR OBJECT_NAME LIKE 'TRG_SGCD%';
-    IF SYS_CONTEXT('USERENV', 'SESSION_USER') IN ('SYS', 'SYSTEM')
-       OR SYS_CONTEXT('USERENV', 'SESSION_USER') <> SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+    IF USER IN ('SYS', 'SYSTEM')
        OR v_objetos > 0 THEN
         RAISE_APPLICATION_ERROR(-20999, 'Ejecute el script en un esquema propio sin objetos SGCD');
     END IF;
@@ -1654,16 +1653,18 @@ CREATE OR REPLACE PROCEDURE SGCD_BORRAR_RECINTO (
     P_ID SGCD_RECINTOS.ID_RECINTO%TYPE
 )
 IS
-    E_EN_USO EXCEPTION;
-    PRAGMA EXCEPTION_INIT(E_EN_USO, -2292);
 BEGIN
     DELETE FROM SGCD_RECINTOS WHERE ID_RECINTO = P_ID;
     IF SQL%ROWCOUNT = 0 THEN
         RAISE_APPLICATION_ERROR(-20872, 'El recinto no existe');
     END IF;
 EXCEPTION
-    WHEN E_EN_USO THEN
-        RAISE_APPLICATION_ERROR(-20873, 'El recinto tiene canchas u horarios asociados');
+    WHEN OTHERS THEN
+        IF SQLCODE = -2292 THEN
+            RAISE_APPLICATION_ERROR(-20873, 'El recinto tiene canchas u horarios asociados');
+        ELSE
+            RAISE;
+        END IF;
 END;
 /
 
@@ -2481,7 +2482,8 @@ CREATE OR REPLACE PACKAGE SGCD_PKG_RESERVAS AS
         p_hora_desde       VARCHAR2,
         p_bloques          NUMBER,
         p_origen           VARCHAR2,
-        p_id_reserva       OUT NUMBER);
+        p_id_reserva       OUT NUMBER,
+        p_confirmar        NUMBER DEFAULT 0);
     PROCEDURE crear_solicitud_web(
         p_id_cliente   NUMBER,
         p_id_cancha    NUMBER,
@@ -2497,13 +2499,18 @@ CREATE OR REPLACE PACKAGE SGCD_PKG_RESERVAS AS
         p_hora_desde VARCHAR2,
         p_bloques    NUMBER,
         p_id_reserva OUT NUMBER);
-    PROCEDURE confirmar_reserva(p_id_reserva NUMBER);
-    PROCEDURE cancelar_reserva(p_id_reserva NUMBER);
+    PROCEDURE confirmar_reserva(
+        p_id_reserva NUMBER,
+        p_confirmar  NUMBER DEFAULT 0);
+    PROCEDURE cancelar_reserva(
+        p_id_reserva NUMBER,
+        p_confirmar  NUMBER DEFAULT 0);
     PROCEDURE reprogramar_reserva(
         p_id_reserva NUMBER,
         p_fecha      DATE,
         p_hora_desde VARCHAR2,
-        p_bloques    NUMBER);
+        p_bloques    NUMBER,
+        p_confirmar  NUMBER DEFAULT 0);
     FUNCTION marcar_completadas RETURN NUMBER;
 END SGCD_PKG_RESERVAS;
 /
@@ -2677,8 +2684,9 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_RESERVAS AS
         p_inicio    DATE,
         p_termino   DATE,
         p_ignorar   NUMBER) IS
-        v_estado SGCD_CANCHAS.ESTADO_CANCHA%TYPE;
-        -- Bloqueo en orden de ID_CANCHA.
+        v_id_cancha SGCD_CANCHAS.ID_CANCHA%TYPE;
+        v_estado    SGCD_CANCHAS.ESTADO_CANCHA%TYPE;
+        -- Bloqueo en orden de ID_CANCHA con cursor explicito.
         CURSOR c_canchas(p_cancha NUMBER) IS
             SELECT c.ID_CANCHA
             FROM   SGCD_CANCHAS c
@@ -2691,19 +2699,30 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_RESERVAS AS
                                    WHERE  cc.ID_CANCHA_PEQUENA = p_cancha)
             ORDER BY c.ID_CANCHA;
     BEGIN
-        FOR r IN c_canchas(p_id_cancha) LOOP
+        OPEN c_canchas(p_id_cancha);
+        LOOP
+            FETCH c_canchas INTO v_id_cancha;
+            EXIT WHEN c_canchas%NOTFOUND;
             SELECT c.ESTADO_CANCHA INTO v_estado
             FROM   SGCD_CANCHAS c
-            WHERE  c.ID_CANCHA = r.ID_CANCHA
+            WHERE  c.ID_CANCHA = v_id_cancha
             FOR UPDATE;
             IF v_estado <> 'DISPONIBLE' THEN
+                CLOSE c_canchas;
                 RAISE_APPLICATION_ERROR(-20041, 'La cancha no esta disponible');
             END IF;
         END LOOP;
+        CLOSE c_canchas;
 
         IF reservas_en_conflicto(p_id_cancha, p_inicio, p_termino, p_ignorar) > 0 THEN
             RAISE_APPLICATION_ERROR(-20043, 'La cancha ya esta reservada en ese horario');
         END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF c_canchas%ISOPEN THEN
+                CLOSE c_canchas;
+            END IF;
+            RAISE;
     END bloquear_canchas;
 
     FUNCTION cotizar_bloques(
@@ -2810,7 +2829,8 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_RESERVAS AS
         p_hora_desde       VARCHAR2,
         p_bloques          NUMBER,
         p_origen           VARCHAR2,
-        p_id_reserva       OUT NUMBER) IS
+        p_id_reserva       OUT NUMBER,
+        p_confirmar        NUMBER DEFAULT 0) IS
         v_estado VARCHAR2(15);
     BEGIN
         validar_origen(p_origen);
@@ -2826,6 +2846,15 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_RESERVAS AS
         validar_cliente(p_id_cliente);
         insertar_reserva(p_id_cliente, p_id_administrador, NULL, p_id_cancha, p_id_modalidad,
                          p_fecha, p_hora_desde, p_bloques, p_origen, v_estado, p_id_reserva);
+        IF p_confirmar = 1 THEN
+            COMMIT;
+        END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF p_confirmar = 1 THEN
+                ROLLBACK;
+            END IF;
+            RAISE;
     END crear_reserva;
 
     PROCEDURE crear_reserva_torneo(
@@ -2871,7 +2900,9 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_RESERVAS AS
                       p_fecha, p_hora_desde, p_bloques, 'WEB', p_id_reserva);
     END crear_solicitud_web;
 
-    PROCEDURE confirmar_reserva(p_id_reserva NUMBER) IS
+    PROCEDURE confirmar_reserva(
+        p_id_reserva NUMBER,
+        p_confirmar  NUMBER DEFAULT 0) IS
         v_estado VARCHAR2(15);
         v_inicio DATE;
     BEGIN
@@ -2895,9 +2926,20 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_RESERVAS AS
         END IF;
         UPDATE SGCD_RESERVAS SET ESTADO_RESERVA = 'CONFIRMADA'
         WHERE  ID_RESERVA = p_id_reserva;
+        IF p_confirmar = 1 THEN
+            COMMIT;
+        END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF p_confirmar = 1 THEN
+                ROLLBACK;
+            END IF;
+            RAISE;
     END confirmar_reserva;
 
-    PROCEDURE cancelar_reserva(p_id_reserva NUMBER) IS
+    PROCEDURE cancelar_reserva(
+        p_id_reserva NUMBER,
+        p_confirmar  NUMBER DEFAULT 0) IS
         v_estado VARCHAR2(15);
     BEGIN
         IF p_id_reserva IS NULL THEN
@@ -2917,13 +2959,23 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_RESERVAS AS
         END IF;
         UPDATE SGCD_RESERVAS SET ESTADO_RESERVA = 'CANCELADA'
         WHERE  ID_RESERVA = p_id_reserva;
+        IF p_confirmar = 1 THEN
+            COMMIT;
+        END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF p_confirmar = 1 THEN
+                ROLLBACK;
+            END IF;
+            RAISE;
     END cancelar_reserva;
 
     PROCEDURE reprogramar_reserva(
         p_id_reserva NUMBER,
         p_fecha      DATE,
         p_hora_desde VARCHAR2,
-        p_bloques    NUMBER) IS
+        p_bloques    NUMBER,
+        p_confirmar  NUMBER DEFAULT 0) IS
         v_estado       VARCHAR2(15);
         v_cancha       NUMBER;
         v_modalidad    NUMBER;
@@ -2968,6 +3020,15 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_RESERVAS AS
                TERMINO_RESERVA  = v_termino,
                IMPORTE_ACORDADO = v_importe
         WHERE  ID_RESERVA = p_id_reserva;
+        IF p_confirmar = 1 THEN
+            COMMIT;
+        END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF p_confirmar = 1 THEN
+                ROLLBACK;
+            END IF;
+            RAISE;
     END reprogramar_reserva;
 
     FUNCTION marcar_completadas RETURN NUMBER IS
@@ -2990,14 +3051,17 @@ CREATE OR REPLACE PACKAGE SGCD_PKG_PAGOS AS
     PROCEDURE registrar_pago(
         p_id_reserva       NUMBER,
         p_medio_pago       VARCHAR2,
-        p_id_administrador NUMBER);
+        p_id_administrador NUMBER,
+        p_confirmar        NUMBER DEFAULT 0);
     PROCEDURE cobrar_diferencia(
         p_id_reserva       NUMBER,
         p_medio_pago       VARCHAR2,
-        p_id_administrador NUMBER);
+        p_id_administrador NUMBER,
+        p_confirmar        NUMBER DEFAULT 0);
     PROCEDURE anular_pago(
         p_id_reserva       NUMBER,
-        p_id_administrador NUMBER);
+        p_id_administrador NUMBER,
+        p_confirmar        NUMBER DEFAULT 0);
     FUNCTION pago_de_reserva(p_id_reserva NUMBER) RETURN SYS_REFCURSOR;
     FUNCTION saldo_reserva(p_id_reserva NUMBER) RETURN NUMBER;
 END SGCD_PKG_PAGOS;
@@ -3052,7 +3116,8 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_PAGOS AS
     PROCEDURE registrar_pago(
         p_id_reserva       NUMBER,
         p_medio_pago       VARCHAR2,
-        p_id_administrador NUMBER) IS
+        p_id_administrador NUMBER,
+        p_confirmar        NUMBER DEFAULT 0) IS
         v_estado        VARCHAR2(15);
         v_acordado      NUMBER(12,2);
         v_id_pago       NUMBER;
@@ -3090,12 +3155,22 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_PAGOS AS
                    ESTADO_PAGO = 'PAGADO'
             WHERE  ID_PAGO = v_id_pago;
         END IF;
+        IF p_confirmar = 1 THEN
+            COMMIT;
+        END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF p_confirmar = 1 THEN
+                ROLLBACK;
+            END IF;
+            RAISE;
     END registrar_pago;
 
     PROCEDURE cobrar_diferencia(
         p_id_reserva       NUMBER,
         p_medio_pago       VARCHAR2,
-        p_id_administrador NUMBER) IS
+        p_id_administrador NUMBER,
+        p_confirmar        NUMBER DEFAULT 0) IS
         v_estado      VARCHAR2(15);
         v_acordado    NUMBER(12,2);
         v_id_pago     NUMBER;
@@ -3132,11 +3207,21 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_PAGOS AS
                FECHA_PAGO  = SYSDATE,
                MEDIO_PAGO  = UPPER(TRIM(p_medio_pago))
         WHERE  ID_PAGO = v_id_pago;
+        IF p_confirmar = 1 THEN
+            COMMIT;
+        END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF p_confirmar = 1 THEN
+                ROLLBACK;
+            END IF;
+            RAISE;
     END cobrar_diferencia;
 
     PROCEDURE anular_pago(
         p_id_reserva       NUMBER,
-        p_id_administrador NUMBER) IS
+        p_id_administrador NUMBER,
+        p_confirmar        NUMBER DEFAULT 0) IS
         v_estado      VARCHAR2(15);
         v_acordado    NUMBER(12,2);
         v_estado_pago VARCHAR2(15);
@@ -3160,6 +3245,15 @@ CREATE OR REPLACE PACKAGE BODY SGCD_PKG_PAGOS AS
 
         UPDATE SGCD_PAGOS SET ESTADO_PAGO = 'ANULADO'
         WHERE  ID_RESERVA = p_id_reserva;
+        IF p_confirmar = 1 THEN
+            COMMIT;
+        END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF p_confirmar = 1 THEN
+                ROLLBACK;
+            END IF;
+            RAISE;
     END anular_pago;
 
     FUNCTION pago_de_reserva(p_id_reserva NUMBER) RETURN SYS_REFCURSOR IS
